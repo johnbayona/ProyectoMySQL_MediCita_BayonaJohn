@@ -130,3 +130,40 @@ DELIMITER ;
 CALL qa_chronic_seed();
 DROP PROCEDURE qa_chronic_seed;
 
+/* 3. DQL */
+-- 1. Llamadas de diciembre: LEFT JOIN conserva pacientes sin teléfono principal.
+SELECT c.scheduled_on fecha_control,CONCAT_WS(' ',p.first_name,p.last_name) paciente,ph.phone telefono_principal,e.program programa,c.control_type tipo_control,CONCAT_WS(' ',d.first_name,d.last_name) medico_tratante
+FROM program_controls c JOIN program_enrollments e ON e.id=c.enrollment_id JOIN patients p ON p.id=e.patient_id
+LEFT JOIN patient_phones ph ON ph.patient_id=p.id AND ph.is_primary=1 JOIN doctors d ON d.id=e.doctor_id
+WHERE c.scheduled_on>='2026-12-01' AND c.scheduled_on<'2027-01-01' AND c.status='PROGRAMADO' ORDER BY fecha_control,paciente;
+-- 2. Mediciones que incumplen en noviembre: comparación estricta contra la meta de su programa.
+SELECT DATE(c.performed_at) fecha,CONCAT_WS(' ',p.first_name,p.last_name) paciente,e.program programa,m.indicator indicador,m.reading valor,g.lower_bound meta_minima,g.upper_bound meta_maxima
+FROM control_measurements m JOIN program_controls c ON c.id=m.control_id
+JOIN program_enrollments e ON e.id=c.enrollment_id
+JOIN program_goals g ON g.program=e.program AND g.indicator=m.indicator JOIN patients p ON p.id=e.patient_id WHERE (m.reading<g.lower_bound OR m.reading>g.upper_bound) AND c.status='REALIZADO' AND c.performed_at>='2026-11-01' AND c.performed_at<'2026-12-01' ORDER BY fecha,paciente,indicador;
+-- 3. Cumplimiento por tratante: agregar solo controles exigibles.
+SELECT CONCAT_WS(' ',d.first_name,d.last_name) medico_tratante,COUNT(*) controles_debidos,SUM(c.status='REALIZADO') realizados,SUM(c.status<>'REALIZADO') no_realizados,
+ROUND(100*SUM(c.status='REALIZADO')/COUNT(*),2) porcentaje_cumplimiento
+FROM program_controls c JOIN program_enrollments e ON e.id=c.enrollment_id JOIN doctors d ON d.id=e.doctor_id
+WHERE c.status<>'CANCELADO' AND c.scheduled_on<=@cutoff GROUP BY d.id ORDER BY porcentaje_cumplimiento,medico_tratante;
+-- 4. Candidatos sin inscripción previa: excluir también egresados mediante NOT EXISTS.
+SELECT p.doc_no documento,CONCAT_WS(' ',p.first_name,p.last_name) paciente,IF(d.code='I10','HIPERTENSION','DIABETES') programa_sugerido,MAX(DATE(t.seen_at)) ultimo_diagnostico
+FROM encounter_diagnoses x JOIN diagnoses d ON d.id=x.diagnosis_id JOIN encounters t ON t.id=x.encounter_id JOIN appointments a ON a.id=t.appointment_id JOIN patients p ON p.id=a.patient_id
+WHERE d.code IN ('I10','E11') AND DATE(t.seen_at)<=@cutoff AND NOT EXISTS(SELECT 1 FROM program_enrollments e WHERE e.patient_id=p.id AND e.program=IF(d.code='I10','HIPERTENSION','DIABETES'))
+GROUP BY p.id,d.code ORDER BY paciente,programa_sugerido;
+-- 5. Atrasos: subconsulta calcula la última realización hasta el corte; NULL conserva el caso sin controles.
+SELECT CONCAT_WS(' ',p.first_name,p.last_name) paciente,e.program programa,e.interval_days intervalo_dias,u.last_visit ultimo_control,
+DATEDIFF(@cutoff,COALESCE(u.last_visit,e.enrolled_on)) dias_sin_control,DATEDIFF(@cutoff,COALESCE(u.last_visit,e.enrolled_on))-e.interval_days dias_de_atraso
+FROM program_enrollments e JOIN patients p ON p.id=e.patient_id LEFT JOIN
+(SELECT enrollment_id,MAX(DATE(performed_at)) last_visit FROM program_controls WHERE status='REALIZADO' AND DATE(performed_at)<=@cutoff GROUP BY enrollment_id) u ON u.enrollment_id=e.id
+WHERE e.status='ACTIVA' AND DATEDIFF(@cutoff,COALESCE(u.last_visit,e.enrolled_on))>e.interval_days ORDER BY dias_de_atraso DESC,paciente;
+-- 6. Unir tomas de ambas fuentes y numerarlas por paciente; en empate horario preferir programa y mayor id.
+WITH readings AS (
+ SELECT e.patient_id,c.performed_at ts,'PROGRAMA' src,m.reading val,m.id rid FROM control_measurements m JOIN program_controls c ON c.id=m.control_id JOIN program_enrollments e ON e.id=c.enrollment_id WHERE m.indicator='SISTOLICA' AND c.status='REALIZADO'
+ UNION ALL SELECT a.patient_id,t.seen_at,'CONSULTA',v.systolic,v.id FROM vital_signs v JOIN encounters t ON t.id=v.encounter_id JOIN appointments a ON a.id=t.appointment_id
+), ranked AS (SELECT readings.*,ROW_NUMBER() OVER(PARTITION BY patient_id ORDER BY ts DESC,(src='PROGRAMA') DESC,rid DESC) rn FROM readings WHERE DATE(ts)<=@cutoff)
+SELECT CONCAT_WS(' ',p.first_name,p.last_name) paciente,r.ts ultima_toma,r.src origen,r.val sistolica,g.upper_bound meta_maxima,CASE WHEN r.val IS NULL THEN NULL WHEN r.val>g.upper_bound THEN 'FUERA_DE_META' ELSE 'EN_META' END estado
+FROM program_enrollments e JOIN patients p ON p.id=e.patient_id LEFT JOIN ranked r ON r.patient_id=p.id AND r.rn=1
+JOIN program_goals g ON g.program=e.program AND g.indicator='SISTOLICA' WHERE e.program='HIPERTENSION' AND e.status='ACTIVA' AND e.enrolled_on<=@cutoff
+ORDER BY (r.val>g.upper_bound) DESC,sistolica DESC,paciente;
+
