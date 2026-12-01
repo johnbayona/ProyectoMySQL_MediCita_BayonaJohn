@@ -44,3 +44,89 @@ CREATE TABLE program_alerts (
 -- Padrón simulado explícito: el modelo original no contiene patients.active.
 CREATE OR REPLACE VIEW v_chronic_active_roster AS SELECT id FROM patients
  WHERE doc_type='CC' AND doc_no IN ('F-1','F-2','F-3','F-4','F-5','F-6','F-7','F-8','F-9','F-10','F-11');
+/* 2. DML */
+SET @cutoff='2026-11-30';
+INSERT INTO program_goals(program,indicator,lower_bound,upper_bound,unit) VALUES
+
+('HIPERTENSION','SISTOLICA',NULL,139,'mmHg'),
+('HIPERTENSION','DIASTOLICA',NULL,89,'mmHg'),
+('HIPERTENSION','IMC',18.5,24.9,'kg/m²'),
+('HIPERTENSION','LDL',NULL,129,'mg/dL'),
+('DIABETES','SISTOLICA',NULL,139,'mmHg'),
+('DIABETES','DIASTOLICA',NULL,89,'mmHg'),
+('DIABETES','IMC',18.5,24.9,'kg/m²'),
+('DIABETES','LDL',NULL,99,'mg/dL'),
+('DIABETES','GLUCOSA',80,130,'mg/dL'),
+('DIABETES','HBA1C',NULL,6.9,'%');
+
+-- Primera atención de la carga limpia para cada candidato. No se cambia el diagnóstico principal.
+INSERT INTO encounter_diagnoses(encounter_id,diagnosis_id,is_primary)
+SELECT e.id,d.id,0 FROM encounters e JOIN appointments a ON a.id=e.appointment_id
+JOIN diagnoses d ON d.code=CASE WHEN a.patient_id<=6 THEN 'I10' ELSE 'E11' END
+WHERE e.id BETWEEN 1 AND 11 AND NOT EXISTS
+ (SELECT 1 FROM encounter_diagnoses x WHERE x.encounter_id=e.id AND x.diagnosis_id=d.id);
+INSERT INTO encounter_diagnoses(encounter_id,diagnosis_id,is_primary)
+SELECT e.id,d.id,0 FROM encounters e JOIN diagnoses d ON d.code='E11'
+WHERE e.id=1 AND NOT EXISTS(SELECT 1 FROM encounter_diagnoses x WHERE x.encounter_id=e.id AND x.diagnosis_id=d.id);
+INSERT INTO program_enrollments(patient_id,doctor_id,program,enrolled_on,interval_days,status,discharged_on,discharge_reason)
+SELECT id,id,IF(id<=6,'HIPERTENSION','DIABETES'),'2026-10-19',IF(id=8,60,30),
+ IF(id=10,'EGRESADA','ACTIVA'),IF(id=10,'2026-11-27',NULL),IF(id=10,'Traslado',NULL)
+FROM doctors WHERE id BETWEEN 1 AND 10 AND active=1 ORDER BY id;
+INSERT INTO program_enrollments(patient_id,doctor_id,program,enrolled_on,interval_days)
+VALUES(1,2,'DIABETES','2026-10-20',90);
+-- Los IDs de inscripción 1–10 corresponden a la carga ordenada sobre tablas nuevas.
+INSERT INTO program_controls(enrollment_id,encounter_id,scheduled_on,control_type,status,performed_at)
+VALUES(1,1,'2026-10-19','MEDICINA','REALIZADO','2026-10-19 08:00:00'),
+(2,NULL,'2026-11-12','ENFERMERIA','INCUMPLIDO',NULL),
+(2,NULL,'2026-11-25','ENFERMERIA','PROGRAMADO',NULL),
+(3,NULL,'2026-11-15','ENFERMERIA','CANCELADO',NULL),
+(1,NULL,'2026-12-04','ENFERMERIA','PROGRAMADO',NULL),
+(2,NULL,'2026-12-05','MEDICINA','PROGRAMADO',NULL);
+INSERT INTO program_controls(enrollment_id,scheduled_on,control_type,status,performed_at)
+SELECT id,'2026-11-20','ENFERMERIA','REALIZADO','2026-11-20 09:00:00' FROM program_enrollments WHERE patient_id BETWEEN 3 AND 10;
+INSERT INTO control_measurements(control_id,indicator,reading)
+SELECT id,'SISTOLICA',150 FROM program_controls WHERE scheduled_on='2026-11-20';
+INSERT INTO control_measurements(control_id,indicator,reading)
+SELECT id,'DIASTOLICA',92 FROM program_controls WHERE scheduled_on='2026-11-20';
+INSERT INTO control_measurements(control_id,indicator,reading)
+SELECT id,'IMC',24.9 FROM program_controls WHERE scheduled_on='2026-11-20';
+INSERT INTO control_measurements(control_id,indicator,reading)
+SELECT id,'SISTOLICA',139 FROM program_controls WHERE encounter_id=1;
+
+INSERT INTO program_alerts(enrollment_id,measurement_id,alert_type,opened_at,detail)
+SELECT e.id,m.id,'FUERA_DE_META',c.performed_at,CONCAT(m.indicator,': ',m.reading,'; mín ',COALESCE(CAST(g.lower_bound AS CHAR),'—'),'; máx ',COALESCE(CAST(g.upper_bound AS CHAR),'—'),' ',g.unit) FROM control_measurements m JOIN program_controls c ON c.id=m.control_id
+JOIN program_enrollments e ON e.id=c.enrollment_id
+JOIN program_goals g ON g.program=e.program AND g.indicator=m.indicator WHERE (m.reading<g.lower_bound OR m.reading>g.upper_bound);
+
+SET @case_alert=(SELECT MIN(id) FROM program_alerts);
+SELECT id,status FROM program_alerts WHERE id=@case_alert;
+UPDATE program_alerts SET status='GESTIONADA',managed_at='2026-11-21 08:00:00',management_note='Llamada simulada: se confirmó seguimiento.' WHERE id=@case_alert;
+
+DROP PROCEDURE IF EXISTS qa_chronic_seed;
+DELIMITER $$
+CREATE PROCEDURE qa_chronic_seed() BEGIN DECLARE v_message TEXT;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1062 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1062 Meta duplicada
+ INSERT INTO program_goals(program,indicator,upper_bound,unit) VALUES('HIPERTENSION','LDL',129,'mg/dL');
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Meta duplicada' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 3819 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 3819 Valor cero
+ INSERT INTO control_measurements(control_id,indicator,reading) SELECT id,'LDL',0 FROM program_controls WHERE encounter_id=1;
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Valor cero' AS prueba,v_message AS rechazo;
+ END;
+END$$
+DELIMITER ;
+CALL qa_chronic_seed();
+DROP PROCEDURE qa_chronic_seed;
+
