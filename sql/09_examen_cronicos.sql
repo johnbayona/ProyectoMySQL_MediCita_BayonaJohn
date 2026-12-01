@@ -167,3 +167,200 @@ FROM program_enrollments e JOIN patients p ON p.id=e.patient_id LEFT JOIN ranked
 JOIN program_goals g ON g.program=e.program AND g.indicator='SISTOLICA' WHERE e.program='HIPERTENSION' AND e.status='ACTIVA' AND e.enrolled_on<=@cutoff
 ORDER BY (r.val>g.upper_bound) DESC,sistolica DESC,paciente;
 
+/* 4. DQL avanzado */
+DROP FUNCTION IF EXISTS fn_dias_sin_control;
+DELIMITER $$
+CREATE FUNCTION fn_dias_sin_control(p_inscripcion BIGINT,p_fecha DATE)
+RETURNS INT NOT DETERMINISTIC READS SQL DATA
+BEGIN
+ RETURN (SELECT DATEDIFF(p_fecha,COALESCE((SELECT MAX(DATE(c.performed_at)) FROM program_controls c
+ WHERE c.enrollment_id=e.id AND c.status='REALIZADO' AND DATE(c.performed_at)<=p_fecha),e.enrolled_on))
+ FROM program_enrollments e WHERE e.id=p_inscripcion);
+END$$
+DELIMITER ;
+-- Esperado: 42,42,10,27,NULL respectivamente.
+SELECT fn_dias_sin_control(1,'2026-11-30') atrasado,fn_dias_sin_control(2,'2026-11-30') nunca,
+fn_dias_sin_control(3,'2026-11-30') al_dia,fn_dias_sin_control(3,'2026-11-15') antes,fn_dias_sin_control(-1,'2026-11-30') inexistente;
+DROP PROCEDURE IF EXISTS sp_inscribir_paciente_cronico;
+DELIMITER $$
+CREATE PROCEDURE sp_inscribir_paciente_cronico(IN p_paciente BIGINT,IN p_programa VARCHAR(40),IN p_medico BIGINT,IN p_fecha DATE,IN p_intervalo_dias INT,OUT p_inscripcion_id BIGINT)
+SQL SECURITY DEFINER
+BEGIN
+ DECLARE v_id BIGINT;
+ DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; SET p_inscripcion_id=NULL; RESIGNAL; END;
+ SET p_inscripcion_id=NULL;
+ START TRANSACTION;
+ IF p_programa IS NULL OR BINARY p_programa NOT IN ('HIPERTENSION','DIABETES') THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Programa no válido'; END IF;
+ IF p_intervalo_dias IS NULL OR p_intervalo_dias NOT IN(30,60,90) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Intervalo no válido'; END IF;
+ IF p_fecha IS NULL THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Falta fecha de inscripción'; END IF;
+ SELECT id INTO v_id FROM patients WHERE id=p_paciente FOR UPDATE;
+ IF v_id IS NULL OR NOT EXISTS(SELECT 1 FROM v_chronic_active_roster WHERE id=p_paciente) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Paciente inexistente o inactivo'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM doctors WHERE id=p_medico AND active=1) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Médico inexistente o inactivo'; END IF;
+ IF NOT EXISTS(SELECT 1 FROM encounters t JOIN appointments a ON a.id=t.appointment_id JOIN encounter_diagnoses x ON x.encounter_id=t.id JOIN diagnoses d ON d.id=x.diagnosis_id
+ WHERE a.patient_id=p_paciente AND DATE(t.seen_at)<=p_fecha AND d.code=IF(p_programa='HIPERTENSION','I10','E11')) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No consta diagnóstico confirmado hasta esa fecha'; END IF;
+ IF EXISTS(SELECT 1 FROM program_enrollments WHERE patient_id=p_paciente AND program=p_programa) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Inscripción existente'; END IF;
+ INSERT INTO program_enrollments(patient_id,doctor_id,program,enrolled_on,interval_days) VALUES(p_paciente,p_medico,p_programa,p_fecha,p_intervalo_dias);
+ SET v_id=LAST_INSERT_ID();
+ INSERT INTO program_controls(enrollment_id,scheduled_on,control_type) VALUES(v_id,DATE_ADD(p_fecha,INTERVAL p_intervalo_dias DAY),'ENFERMERIA');
+ COMMIT; SET p_inscripcion_id=v_id;
+END$$
+DELIMITER ;
+CALL sp_inscribir_paciente_cronico(11,'DIABETES',1,'2026-11-30',30,@new_id);
+-- Esperado: inscripción activa y primer control 30/12.
+SELECT e.id,e.status,c.scheduled_on,c.control_type FROM program_enrollments e JOIN program_controls c ON c.enrollment_id=e.id WHERE e.id=@new_id;
+
+DROP PROCEDURE IF EXISTS qa_chronic_admission;
+DELIMITER $$
+CREATE PROCEDURE qa_chronic_admission() BEGIN DECLARE v_message TEXT;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Programa
+ CALL sp_inscribir_paciente_cronico(11,'OTRO',1,'2026-11-30',30,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Programa' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Intervalo
+ CALL sp_inscribir_paciente_cronico(11,'DIABETES',1,'2026-11-30',45,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Intervalo' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Paciente fuera del padrón
+ CALL sp_inscribir_paciente_cronico(12,'DIABETES',1,'2026-11-30',30,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Paciente fuera del padrón' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Médico no habilitado
+ CALL sp_inscribir_paciente_cronico(11,'DIABETES',99999,'2026-11-30',30,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Médico no habilitado' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Diagnóstico posterior
+ CALL sp_inscribir_paciente_cronico(11,'DIABETES',1,'2026-09-01',30,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Diagnóstico posterior' AS prueba,v_message AS rechazo;
+ END;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Inscripción repetida
+ CALL sp_inscribir_paciente_cronico(11,'DIABETES',1,'2026-11-30',30,@bad);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Inscripción repetida' AS prueba,v_message AS rechazo;
+ END;
+END$$
+DELIMITER ;
+CALL qa_chronic_admission();
+DROP PROCEDURE qa_chronic_admission;
+
+DROP TRIGGER IF EXISTS trg_control_measurements_after_insert;
+DELIMITER $$
+CREATE TRIGGER trg_control_measurements_after_insert AFTER INSERT ON control_measurements FOR EACH ROW
+BEGIN
+ DECLARE v_status VARCHAR(20); DECLARE v_at DATETIME; DECLARE v_enrollment BIGINT; DECLARE v_program VARCHAR(20);
+ DECLARE v_min,v_max DECIMAL(8,2); DECLARE v_unit VARCHAR(12);
+ SELECT c.status,c.performed_at,e.id,e.program INTO v_status,v_at,v_enrollment,v_program
+ FROM program_controls c JOIN program_enrollments e ON e.id=c.enrollment_id WHERE c.id=NEW.control_id FOR SHARE;
+ IF v_status<>'REALIZADO' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='El control debe estar realizado'; END IF;
+ SELECT MAX(lower_bound),MAX(upper_bound),MAX(unit) INTO v_min,v_max,v_unit FROM program_goals WHERE program=v_program AND indicator=NEW.indicator;
+ IF NEW.reading<v_min OR NEW.reading>v_max THEN
+ INSERT INTO program_alerts(enrollment_id,measurement_id,alert_type,opened_at,detail)
+ VALUES(v_enrollment,NEW.id,'FUERA_DE_META',v_at,CONCAT(NEW.indicator,': ',NEW.reading,'; mín ',COALESCE(CAST(v_min AS CHAR),'—'),'; máx ',COALESCE(CAST(v_max AS CHAR),'—'),' ',v_unit));
+ END IF;
+END$$
+DELIMITER ;
+-- El enlace clínico opcional corresponde al paciente inscrito.
+DROP TRIGGER IF EXISTS trg_chronic_control_before_insert;
+DELIMITER $$
+CREATE TRIGGER trg_chronic_control_before_insert BEFORE INSERT ON program_controls FOR EACH ROW
+BEGIN
+ IF NEW.encounter_id IS NOT NULL AND NOT EXISTS(
+ SELECT 1 FROM encounters t JOIN appointments a ON a.id=t.appointment_id
+ JOIN program_enrollments e ON e.patient_id=a.patient_id
+ WHERE t.id=NEW.encounter_id AND e.id=NEW.enrollment_id AND NEW.control_type='MEDICINA')
+ THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Atención ajena al paciente o control no médico'; END IF;
+END$$
+DELIMITER ;
+-- Impide invalidar mediciones ya aceptadas.
+DROP TRIGGER IF EXISTS trg_chronic_control_before_update;
+DELIMITER $$
+CREATE TRIGGER trg_chronic_control_before_update BEFORE UPDATE ON program_controls FOR EACH ROW
+BEGIN
+ IF (NEW.status<>'REALIZADO' OR NOT(NEW.performed_at<=>OLD.performed_at)) AND EXISTS(SELECT 1 FROM control_measurements WHERE control_id=OLD.id) THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='Control con mediciones: conservar estado y hora'; END IF;
+END$$
+DELIMITER ;
+INSERT INTO program_controls(enrollment_id,scheduled_on,control_type) VALUES(3,'2026-11-28','ENFERMERIA');
+SET @demo=LAST_INSERT_ID();
+
+DROP PROCEDURE IF EXISTS qa_chronic_measure;
+DELIMITER $$
+CREATE PROCEDURE qa_chronic_measure() BEGIN DECLARE v_message TEXT;
+ BEGIN
+ DECLARE v_failed BOOLEAN DEFAULT FALSE;
+ BEGIN
+ DECLARE CONTINUE HANDLER FOR 1644 BEGIN GET DIAGNOSTICS CONDITION 1 v_message=MESSAGE_TEXT; SET v_failed=TRUE; END;
+ -- ⚠️ ESPERADO: ERROR 1644 Control programado
+ INSERT INTO control_measurements(control_id,indicator,reading) VALUES(@demo,'LDL',140);
+ END;
+ IF NOT v_failed THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='No se produjo el rechazo esperado'; END IF;
+ SELECT 'Control programado' AS prueba,v_message AS rechazo;
+ END;
+END$$
+DELIMITER ;
+CALL qa_chronic_measure();
+DROP PROCEDURE qa_chronic_measure;
+
+UPDATE program_controls SET status='REALIZADO',performed_at='2026-11-28 10:00:00' WHERE id=@demo;
+INSERT INTO control_measurements(control_id,indicator,reading) VALUES(@demo,'LDL',140),(@demo,'IMC',18.5),(@demo,'GLUCOSA',155);
+-- Evidencia trigger: solo LDL tiene alerta; IMC toca mínimo y glucosa carece de meta.
+SELECT m.indicator,m.reading,a.alert_type,a.detail FROM control_measurements m LEFT JOIN program_alerts a ON a.measurement_id=m.id WHERE m.control_id=@demo ORDER BY m.id;
+DROP EVENT IF EXISTS evt_alertar_sin_control_diario;
+DELIMITER $$
+CREATE EVENT evt_alertar_sin_control_diario ON SCHEDULE EVERY 1 DAY STARTS CURRENT_TIMESTAMP + INTERVAL 2 SECOND DO
+BEGIN
+ DECLARE v_cut DATE DEFAULT '2026-11-30';
+ DECLARE EXIT HANDLER FOR SQLEXCEPTION BEGIN ROLLBACK; RESIGNAL; END;
+ START TRANSACTION;
+ UPDATE program_controls SET status='INCUMPLIDO' WHERE status='PROGRAMADO' AND scheduled_on<v_cut;
+ INSERT INTO program_alerts(enrollment_id,alert_type,opened_at,detail)
+ SELECT e.id,'SIN_CONTROL',v_cut,CONCAT(fn_dias_sin_control(e.id,v_cut),' días sin control; intervalo ',e.interval_days)
+ FROM program_enrollments e WHERE e.status='ACTIVA' AND e.enrolled_on<=v_cut AND fn_dias_sin_control(e.id,v_cut)>e.interval_days
+ AND NOT EXISTS(SELECT 1 FROM program_alerts a WHERE a.open_slot=e.id);
+ COMMIT;
+END$$
+DELIMITER ;
+SELECT SLEEP(4);
+SET @first_run=(SELECT LAST_EXECUTED FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE() AND EVENT_NAME='evt_alertar_sin_control_diario');
+SET @first_count=(SELECT COUNT(*) FROM program_alerts WHERE open_slot IS NOT NULL);
+ALTER EVENT evt_alertar_sin_control_diario ON SCHEDULE EVERY 1 DAY STARTS CURRENT_TIMESTAMP + INTERVAL 2 SECOND ENABLE;
+SELECT SLEEP(4);
+-- Esperado: dos ejecuciones distintas, mismo total positivo y cero programados vencidos.
+SELECT @first_run primera,LAST_EXECUTED segunda,@first_count alertas_primera,
+ (SELECT COUNT(*) FROM program_alerts WHERE open_slot IS NOT NULL) alertas_segunda,
+ (SELECT COUNT(*) FROM program_controls WHERE status='PROGRAMADO' AND scheduled_on<'2026-11-30') vencidos_sin_marcar
+ FROM information_schema.EVENTS WHERE EVENT_SCHEMA=DATABASE() AND EVENT_NAME='evt_alertar_sin_control_diario';
+ALTER EVENT evt_alertar_sin_control_diario DISABLE;
